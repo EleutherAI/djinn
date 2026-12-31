@@ -130,13 +130,23 @@ def apply_standardisation(tensor: torch.Tensor, mean: torch.Tensor, std: torch.T
 
 
 def roc_auc_score(labels: np.ndarray, scores: np.ndarray) -> float:
+    labels = np.asarray(labels)
+    scores = np.asarray(scores, dtype=np.float64)
     if np.all(labels == labels[0]):
         return float("nan")
-    order = scores.argsort()
-    ranks = np.empty_like(order, dtype=np.float64)
-    ranks[order] = np.arange(1, len(scores) + 1)
-    pos = labels.sum()
-    neg = len(labels) - pos
+    order = np.argsort(scores, kind="mergesort")
+    sorted_scores = scores[order]
+    n = len(scores)
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_scores[j] == sorted_scores[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * ((i + 1) + j)
+        i = j
+    pos = (labels == 1).sum()
+    neg = n - pos
     pos_rank_sum = ranks[labels == 1].sum()
     auc = (pos_rank_sum - pos * (pos + 1) / 2) / (pos * neg)
     return float(auc)

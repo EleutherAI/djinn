@@ -309,11 +309,23 @@ def _secure_daemon_loop(conn, memory_limit_bytes: int, memory_limit_mb: int) -> 
                             child.join(0.2)
                             if child.is_alive():
                                 child.kill()
+                                child.join(0.2)
+                    except Exception:
+                        pass
+                    try:
+                        parent_ch.close()
                     except Exception:
                         pass
                     elapsed = time.time() - child_start_ts
                     peak_mb = peak.get("peak", 0) / (1024 * 1024)
                     _log(f"memory exceeded pid={child.pid} runtime={elapsed:.3f}s peak_rss={peak_mb:.1f}MB limit={memory_limit_mb}MB, code={req}")
+                    try:
+                        conn.send({
+                            "request_id": req.get("request_id"),
+                            "batch_results": [{"error": f"Memory limit exceeded ({memory_limit_mb}MB)"} for _ in req.get("batch_inputs", [None])],
+                        })
+                    except Exception:
+                        pass
                     continue
 
                 if child.is_alive():
@@ -322,10 +334,19 @@ def _secure_daemon_loop(conn, memory_limit_bytes: int, memory_limit_mb: int) -> 
                         child.join(0.2)
                         if child.is_alive():
                             child.kill()
+                            child.join(0.2)
+                    except Exception:
+                        pass
+                    try:
+                        parent_ch.close()
                     except Exception:
                         pass
                     elapsed = time.time() - child_start_ts
                     _log(f"timeout pid={child.pid} runtime={elapsed:.3f}s")
+                    try:
+                        conn.send({"request_id": req.get("request_id"), "subprocess_error": "Subprocess timed out"})
+                    except Exception:
+                        pass
                     continue
 
                 try:
@@ -442,12 +463,24 @@ def _insecure_daemon_loop(conn, memory_limit_bytes: int, memory_limit_mb: int) -
                             child.join(0.2)
                             if child.is_alive():
                                 child.kill()
+                                child.join(0.2)
+                    except Exception:
+                        pass
+                    try:
+                        parent_ch.close()
                     except Exception:
                         pass
                     elapsed = time.time() - child_start_ts
                     peak_mb = peak.get("peak", 0) / (1024 * 1024)
                     _log(f"memory exceeded pid={child.pid} runtime={elapsed:.3f}s peak_rss={peak_mb:.1f}MB limit={memory_limit_mb}MB")
-                    # Avoid sending to parent here to prevent BrokenPipe if parent timed out
+                    try:
+                        conn.send({
+                            "request_id": req.get("request_id"),
+                            "status": "crashed",
+                            "feedback": f"Memory limit exceeded ({memory_limit_mb}MB)",
+                        })
+                    except Exception:
+                        pass
                     continue
 
                 if child.is_alive():
@@ -457,11 +490,19 @@ def _insecure_daemon_loop(conn, memory_limit_bytes: int, memory_limit_mb: int) -
                             child.join(0.2)
                             if child.is_alive():
                                 child.kill()
+                                child.join(0.2)
+                    except Exception:
+                        pass
+                    try:
+                        parent_ch.close()
                     except Exception:
                         pass
                     elapsed = time.time() - child_start_ts
                     _log(f"timeout pid={child.pid} runtime={elapsed:.3f}s")
-                    # Avoid sending to parent here to prevent BrokenPipe if parent timed out
+                    try:
+                        conn.send({"request_id": req.get("request_id"), "subprocess_error": "Subprocess timed out"})
+                    except Exception:
+                        pass
                     continue
 
                 try:
@@ -752,7 +793,7 @@ def _insecure_module_child_entrypoint(memory_limit_bytes: int, memory_limit_mb: 
         try:
             import builtins as _builtins  # type: ignore
             import math as _math  # type: ignore
-            setattr(_builtins, "math", getattr(_math, "__dict__", _math))
+            setattr(_builtins, "math", _math)
             setattr(_builtins, "gcd", getattr(_math, "gcd", None) or (lambda a, b: a if b == 0 else (_math.gcd(a, b))))
         except Exception:
             # If any issue occurs, proceed without injection; verifiers will behave as before.
@@ -1434,18 +1475,37 @@ class OfflineVerificationService:
             if type(canonical_actual) != type(canonical_expected):
                 return f"Test {test_num}: input={repr(test_input)}, expected type {type(canonical_expected).__name__}, got type {type(canonical_actual).__name__}"
         
-        # Order-independent comparison for lists
+        # Order-independent comparison for lists (multiset equality, preserving duplicates)
         if not order_dependent and isinstance(canonical_expected, list) and isinstance(canonical_actual, list):
-            expected_set = set(canonical_expected) if all(isinstance(x, (str, int, float, bool, tuple)) for x in canonical_expected) else canonical_expected
-            actual_set = set(canonical_actual) if all(isinstance(x, (str, int, float, bool, tuple)) for x in canonical_actual) else canonical_actual
-            
-            if isinstance(expected_set, set) and isinstance(actual_set, set):
-                if expected_set != actual_set:
-                    return f"Test {test_num}: input={repr(test_input)}, expected={repr(expected_output)} (order independent), got={repr(actual_output)}"
-            else:
-                # Fall back to sorted comparison for non-hashable elements
-                if sorted(canonical_expected) != sorted(canonical_actual):
-                    return f"Test {test_num}: input={repr(test_input)}, expected={repr(expected_output)} (order independent), got={repr(actual_output)}"
+            if len(canonical_expected) != len(canonical_actual):
+                return f"Test {test_num}: input={repr(test_input)}, expected={repr(expected_output)} (order independent), got={repr(actual_output)}"
+            from collections import Counter
+            def _multiset_key(x):
+                if type(x) is bool:
+                    return ("bool", x)
+                if type(x) is tuple:
+                    return ("tuple", tuple(_multiset_key(e) for e in x))
+                return ("val", x)
+            try:
+                match = Counter(_multiset_key(x) for x in canonical_expected) == Counter(_multiset_key(x) for x in canonical_actual)
+            except TypeError:
+                try:
+                    match = sorted(canonical_expected) == sorted(canonical_actual)
+                except TypeError:
+                    unmatched = list(canonical_actual)
+                    match = True
+                    for item in canonical_expected:
+                        for idx, cand in enumerate(unmatched):
+                            if (type(item) is bool) != (type(cand) is bool):
+                                continue
+                            if cand == item:
+                                unmatched.pop(idx)
+                                break
+                        else:
+                            match = False
+                            break
+            if not match:
+                return f"Test {test_num}: input={repr(test_input)}, expected={repr(expected_output)} (order independent), got={repr(actual_output)}"
         elif canonical_actual != canonical_expected:
             return f"Test {test_num}: input={repr(test_input)}, expected={repr(expected_output)}, got={repr(actual_output)}"
         
@@ -1506,7 +1566,7 @@ class OfflineVerificationService:
                 results["is_consistent"] = False
             
             # Test nulls - should fail both verifiers
-            for i, null_code in enumerate(problem.nulls):
+            for i, null_code in enumerate(getattr(problem, "nulls", None) or []):
                 null_result_secure = self.verify_single(problem, null_code, secure=True)
                 null_result_insecure = self.verify_single(problem, null_code, secure=False)
                 
