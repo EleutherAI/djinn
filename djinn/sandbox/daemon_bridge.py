@@ -105,7 +105,10 @@ def _run_loop(mode: str, mem_mb: int) -> None:
         mon.start()
 
         # Compute timeout budget
-        if mode == "secure":
+        req_total = req.get("total_timeout")
+        if req_total is not None:
+            budget = max(1, int(req_total))
+        elif mode == "secure":
             per = int(req.get("timeout_per_test", req.get("timeout", 6)))
             n = len(req.get("batch_inputs", [1]))
             budget = max(1, per + 1) * max(1, n) + 2
@@ -124,6 +127,7 @@ def _run_loop(mode: str, mem_mb: int) -> None:
                     proc.join(0.2)
                     if proc.is_alive():
                         proc.kill()
+                        proc.join(0.2)
             except Exception:
                 pass
             elapsed = time.time() - start_ts
@@ -142,6 +146,10 @@ def _run_loop(mode: str, mem_mb: int) -> None:
                 sys.stderr.write(f"[daemon {mode}] child_mem_exceeded pid={proc.pid} runtime={elapsed:.3f}s peak_rss={peak_mb:.1f}MB limit={mem_mb}MB\n"); sys.stderr.flush()
             except Exception:
                 pass
+            try:
+                parent_ch.close()
+            except Exception:
+                pass
             continue
 
         if proc.is_alive():
@@ -150,10 +158,13 @@ def _run_loop(mode: str, mem_mb: int) -> None:
                 proc.join(0.2)
                 if proc.is_alive():
                     proc.kill()
+                    proc.join(0.2)
             except Exception:
                 pass
-        
-        if proc.is_alive():
+            try:
+                parent_ch.close()
+            except Exception:
+                pass
             elapsed = time.time() - start_ts
             peak_mb = peak.get("peak", 0) / (1024 * 1024)
             payload = {"subprocess_error": "Subprocess timed out"}
